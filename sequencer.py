@@ -2,7 +2,7 @@
 # RINGTONE HAPTIC GENERATOR FOR ANDROID v1.0.0 — sequencer.py
 # Material 3 Expressive DAW-like Haptic Sequencer Window with zoomable/scrollable
 # waveform timeline, BPM Beat Grid (1/4, 1/8, 1/16 snap), organic-envelope &
-# editable haptic clips (Original, Click, Punch, Swell, Rumble), Amplitude
+# pitch-slide haptic clips (Original, Click, Punch, Swell, Rumble), Amplitude
 # (0–100%) & Frequency (80–250 Hz) automation lanes with 12-TET musical note
 # readouts, resizable lane dividers, Undo/Redo history, DAW keyboard shortcuts,
 # LPF haptic preview transport, and ANDROID_HAPTIC=1 OGG export.
@@ -51,12 +51,11 @@ def format_freq_with_note(hz: float) -> str:
 
 
 def _clone_clip(clip: dict) -> dict:
-    """Deep-copies a clip dict including its optional organic envelope curves."""
+    """Deep-copies a clip dict including its optional organic envelope & pitch-slide curves."""
     copied = dict(clip)
-    if copied.get("env_curve") is not None:
-        copied["env_curve"] = list(copied["env_curve"])
-    if copied.get("orig_env_curve") is not None:
-        copied["orig_env_curve"] = list(copied["orig_env_curve"])
+    for key in ("env_curve", "orig_env_curve", "freq_curve", "orig_freq_curve"):
+        if copied.get(key) is not None:
+            copied[key] = list(copied[key])
     return copied
 
 
@@ -80,7 +79,6 @@ class HapticTimelineRenderer:
         if num_samples <= 1:
             return np.ones(max(1, num_samples), dtype=np.float32)
 
-        # Organic transcribed envelope: preserves real audio double-hits, ripples & groove!
         if shape == "Original" and env_curve is not None and len(env_curve) >= 2:
             src = np.asarray(env_curve, dtype=np.float64)
             x_src = np.linspace(0.0, 1.0, len(src), dtype=np.float64)
@@ -125,7 +123,6 @@ class HapticTimelineRenderer:
             )
             return np.clip(env, 0.0, 1.0).astype(np.float32)
 
-        # Rumble: lively dual-modulated tactile texture with clean edge ramps
         ramp = max(1, min(num_samples // 4, int(round(0.008 * sr))))
         env = np.ones(num_samples, dtype=np.float64)
         env[:ramp] = np.linspace(0.0, 1.0, ramp, endpoint=True)
@@ -133,6 +130,33 @@ class HapticTimelineRenderer:
         t_local = np.arange(num_samples, dtype=np.float64) / float(sr)
         texture = 0.84 + 0.10 * np.sin(2.0 * np.pi * 15.0 * t_local) + 0.06 * np.sin(2.0 * np.pi * 27.0 * t_local)
         return np.clip(env * texture, 0.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def build_clip_freq_delta(
+        num_samples: int,
+        shape: str,
+        freq_curve: list[float] | None = None,
+    ) -> np.ndarray:
+        """Generates sample-accurate Hz pitch-slide deltas for Original or synthetic clips."""
+        if num_samples <= 1:
+            return np.zeros(max(1, num_samples), dtype=np.float64)
+
+        if shape == "Original" and freq_curve is not None and len(freq_curve) >= 2:
+            src = np.asarray(freq_curve, dtype=np.float64)
+            x_src = np.linspace(0.0, 1.0, len(src), dtype=np.float64)
+            x_dst = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
+            return np.interp(x_dst, x_src, src)
+
+        u = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
+        if shape == "Click":
+            return 28.0 * np.exp(-7.5 * u)
+        if shape == "Punch":
+            return 24.0 * np.exp(-5.0 * u) - 12.0 * u
+        if shape == "Swell":
+            return -16.0 + 38.0 * np.power(u, 1.25)
+        if shape == "Rumble":
+            return 6.0 * np.sin(2.0 * np.pi * 2.5 * u)
+        return np.zeros(num_samples, dtype=np.float64)
 
     @staticmethod
     def _compute_wideband_compensation(inst_freq: np.ndarray) -> np.ndarray:
@@ -176,13 +200,13 @@ class HapticTimelineRenderer:
             env = cls.build_clip_shape_envelope(n_clip, sr, shape, clip.get("env_curve")) * amp
             clip_env[s_idx:e_idx] = np.maximum(clip_env[s_idx:e_idx], env)
 
-            offset = freq - cls.BASE_FREQ_HZ
+            freq_delta = cls.build_clip_freq_delta(n_clip, shape, clip.get("freq_curve"))
+            offset = (freq - cls.BASE_FREQ_HZ) + freq_delta
             freq_offset_num[s_idx:e_idx] += env.astype(np.float64) * offset
             freq_offset_den[s_idx:e_idx] += env.astype(np.float64)
 
         sample_t = np.arange(num_samples, dtype=np.float64) / float(sr)
 
-        # Interpolate Amplitude Automation Lane (0.0 .. 1.0)
         if amp_points:
             sorted_amp = sorted(amp_points, key=lambda p: p[0])
             a_t = np.array([p[0] for p in sorted_amp], dtype=np.float64)
@@ -191,7 +215,6 @@ class HapticTimelineRenderer:
         else:
             auto_amp = np.ones(num_samples, dtype=np.float32)
 
-        # Interpolate Frequency Automation Lane (80 .. 250 Hz)
         if freq_points:
             sorted_freq = sorted(freq_points, key=lambda p: p[0])
             f_t = np.array([p[0] for p in sorted_freq], dtype=np.float64)
@@ -218,14 +241,13 @@ class HapticTimelineRenderer:
             b_env, a_env = scipy.signal.butter(2, 38.0 / nyquist, btype="low")
             final_env = np.clip(scipy.signal.filtfilt(b_env, a_env, final_env), 0.0, 1.0)
 
-            b_frq, a_frq = scipy.signal.butter(2, 16.0 / nyquist, btype="low")
+            b_frq, a_frq = scipy.signal.butter(2, 18.0 / nyquist, btype="low")
             inst_freq = np.clip(
                 scipy.signal.filtfilt(b_frq, a_frq, inst_freq),
                 cls.MIN_FREQ_HZ,
                 cls.MAX_FREQ_HZ,
             )
 
-        # Gentle off-resonance LRA compensation whenever frequency sweeps outside 120–200 Hz
         comp_gain = cls._compute_wideband_compensation(inst_freq)
         final_env = np.clip(final_env * comp_gain, 0.0, 0.98)
 
@@ -260,7 +282,6 @@ class HapticTimelineRenderer:
         if mode == "Haptic LPF":
             return np.clip(haptic_lpf * 0.92, -1.0, 1.0).astype(np.float32)
 
-        # Mix mode: balanced original audio + warm low-pass filtered haptic pulse
         mixed = np.tanh((0.72 * audio_seg) + (0.62 * haptic_lpf))
         return mixed.astype(np.float32)
 
@@ -344,7 +365,6 @@ class _AudioPreviewPlayer:
                 self.is_playing = True
                 return True
 
-            # Linux: try ffplay, then aplay, then paplay
             for cmd in (
                 ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", tmp_path],
                 ["aplay", "-q", tmp_path],
@@ -461,7 +481,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.num_samples = len(self.mono_audio)
         self.duration_sec = max(0.5, self.num_samples / float(self.sr))
 
-        # Resizable lane heights (in raw canvas pixels)
         self.wave_h: int = self.DEFAULT_WAVE_H
         self.clip_h: int = self.DEFAULT_CLIP_H
         self.amp_h: int = self.DEFAULT_AMP_H
@@ -480,7 +499,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.source_name = source_name
         self.on_export_complete = on_export_complete
 
-        # Sequencer timeline state
         self._next_clip_id = 1
         self.clips: list[dict] = self._normalize_clips(clips or [])
         self.amp_points: list[list[float]] = self._normalize_automation(
@@ -501,14 +519,12 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.selected_clip_id: int | None = self.clips[0]["id"] if self.clips else None
         self.brush_shape = "Punch"
 
-        # Undo / Redo & Clipboard state
         self._undo_stack: list[tuple[list[dict], list[list[float]], list[list[float]]]] = []
         self._redo_stack: list[tuple[list[dict], list[list[float]], list[list[float]]]] = []
         self._clipboard_clip: dict | None = None
         self._amp_slider_dragging = False
         self._freq_slider_dragging = False
 
-        # Viewport & transport state
         self.bpm_val = float(np.clip(bpm if bpm and bpm > 0 else 120.0, 40.0, 240.0))
         self.bpm_var = ctk.StringVar(value=f"{self.bpm_val:.1f}")
         self.snap_var = ctk.StringVar(value="1/8")
@@ -523,7 +539,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.view_start_sec = 0.0
         self.playhead_sec = 0.0
 
-        # Drag & hover interaction state
         self._drag_state: dict | None = None
         self._hovered_divider: str | None = None
         self._hover_tooltip: tuple[float, float, str] | None = None
@@ -532,7 +547,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self._play_timer_id: str | None = None
         self._player = _AudioPreviewPlayer()
 
-        # Window setup
         self.title(self.WINDOW_TITLE)
         self.geometry("1260x820")
         self.minsize(960, 680)
@@ -670,6 +684,11 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             orig_raw = item.get("orig_env_curve") or raw_curve
             orig_curve = [float(np.clip(v, 0.0, 1.0)) for v in orig_raw] if orig_raw else None
 
+            raw_fcurve = item.get("freq_curve")
+            fcurve = [float(v) for v in raw_fcurve] if raw_fcurve else None
+            orig_fraw = item.get("orig_freq_curve") or raw_fcurve
+            orig_fcurve = [float(v) for v in orig_fraw] if orig_fraw else None
+
             normalized.append(
                 {
                     "id": self._alloc_clip_id(),
@@ -680,6 +699,8 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                     "frequency": freq,
                     "env_curve": curve,
                     "orig_env_curve": orig_curve,
+                    "freq_curve": fcurve,
+                    "orig_freq_curve": orig_fcurve,
                 }
             )
         normalized.sort(key=lambda c: c["start"])
@@ -707,7 +728,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
 
         pts.sort(key=lambda p: p[0])
 
-        # Ensure clean endpoints spanning [0.0, duration_sec]
         if pts[0][0] > 0.02:
             pts.insert(0, [0.0, pts[0][1]])
         else:
@@ -768,7 +788,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.toolbar.grid(row=0, column=0, padx=16, pady=(14, 8), sticky="ew")
         self.toolbar.grid_columnconfigure(1, weight=1)
 
-        # Left Transport Group
         left_bar = ctk.CTkFrame(self.toolbar, fg_color="transparent")
         left_bar.grid(row=0, column=0, padx=(12, 6), pady=10, sticky="w")
 
@@ -823,7 +842,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             btn.configure(width=82 if opt_name == "Haptic LPF" else 62)
         self.preview_group.pack(side="left")
 
-        # Center BPM, Snap & Zoom Controls
         mid_bar = ctk.CTkFrame(self.toolbar, fg_color="transparent")
         mid_bar.grid(row=0, column=1, padx=6, pady=10)
 
@@ -892,7 +910,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             btn.configure(width=44)
         self.snap_group.pack(side="left", padx=(0, 10))
 
-        # Zoom controls
         ctk.CTkButton(
             mid_bar,
             text="−",
@@ -930,7 +947,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             command=lambda: self._zoom_by(1.33),
         ).pack(side="left", padx=2)
 
-        # Right Export Button
         right_bar = ctk.CTkFrame(self.toolbar, fg_color="transparent")
         right_bar.grid(row=0, column=2, padx=(6, 12), pady=10, sticky="e")
 
@@ -962,7 +978,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.timeline_card.grid_columnconfigure(1, weight=1)
         self.timeline_card.grid_rowconfigure(1, weight=1)
 
-        # Sub-header strip showing track name & clip count
         hdr_strip = ctk.CTkFrame(self.timeline_card, fg_color="transparent")
         hdr_strip.grid(row=0, column=0, columnspan=3, padx=18, pady=(12, 6), sticky="ew")
         hdr_strip.grid_columnconfigure(0, weight=1)
@@ -990,7 +1005,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
 
         bg_low = self._c("md-sys-color-surface-container-low")
 
-        # Fixed Left Track Header Column (vertically synced with timeline canvas)
         self.header_col = ctk.CTkFrame(
             self.timeline_card,
             width=164,
@@ -1032,7 +1046,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self._bind_vertical_wheel_recursive(self.header_canvas)
         self._bind_vertical_wheel_recursive(self.header_inner)
 
-        # Right Scrollable/Zoomable Timeline Canvas Container
         canvas_wrap = ctk.CTkFrame(
             self.timeline_card,
             height=self.total_canvas_h + 12,
@@ -1076,7 +1089,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         )
         self.h_scroll.grid(row=2, column=1, padx=(0, 6), pady=(0, 12), sticky="ew")
 
-        # Bind canvas interactions
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<Leave>", self._on_canvas_leave)
         self.canvas.bind("<Button-1>", self._on_canvas_press)
@@ -1102,7 +1114,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.inspector.grid(row=2, column=0, padx=16, pady=(6, 14), sticky="ew")
         self.inspector.grid_columnconfigure(1, weight=1)
 
-        # Left Inspector: Clip Shape & Parameters
         insp_left = ctk.CTkFrame(self.inspector, fg_color="transparent")
         insp_left.grid(row=0, column=0, padx=(18, 12), pady=12, sticky="w")
 
@@ -1126,7 +1137,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             btn.configure(width=72 if opt_name == "Original" else 64)
         self.shape_group.grid(row=1, column=0, columnspan=3, sticky="ew")
 
-        # Center Inspector: Sliders for Selected Clip Amplitude & Frequency
         insp_mid = ctk.CTkFrame(self.inspector, fg_color="transparent")
         insp_mid.grid(row=0, column=1, padx=12, pady=12, sticky="ew")
         insp_mid.grid_columnconfigure(1, weight=1)
@@ -1197,7 +1207,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         )
         self.clip_freq_badge.grid(row=1, column=2, padx=(10, 0), pady=4)
 
-        # Right Inspector: Quick Actions
         insp_right = ctk.CTkFrame(self.inspector, fg_color="transparent")
         insp_right.grid(row=0, column=2, padx=(12, 18), pady=12, sticky="e")
 
@@ -1264,11 +1273,10 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             command=self._reset_freq_lane,
         ).pack(side="left")
 
-        # Bottom Status Bar inside Inspector
         self.status_lbl = ctk.CTkLabel(
             self.inspector,
             text=(
-                "Ready • Transcribed clips preserve organic audio contours (Original) • "
+                "Ready • Original clips keep full organic contours & pitch slides • "
                 "Ctrl+Z/Y: Undo/Redo • Ctrl+C/X/V/D: Edit • Arrows: Nudge • Space: Play • Ctrl+S: Export"
             ),
             font=f_caption,
@@ -1291,7 +1299,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self._freq_slider_dragging = False
 
     def _build_track_headers(self, f_label, f_caption) -> None:
-        """Builds pixel-exact track header rows aligned vertically with the 5 canvas lanes."""
         bg_low = self._c("md-sys-color-surface-container-low")
         bg_tok = self.m3["md-sys-color-surface-container-low"]
         outline_v = self._c("md-sys-color-outline-variant")
@@ -1307,7 +1314,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             self._lane_headers[key] = row
             return body
 
-        # Lane 0: Ruler
         h0 = _make_lane_row("ruler", self.RULER_H)
         ctk.CTkLabel(
             h0,
@@ -1319,7 +1325,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             anchor="w",
         ).pack(fill="both", expand=True)
 
-        # Lane 1: Audio Waveform
         h1 = _make_lane_row("wave", self.wave_h)
         ctk.CTkLabel(
             h1,
@@ -1355,7 +1360,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                 command=self._redraw_timeline,
             ).pack(anchor="w", pady=(6, 0))
 
-        # Lane 2: Haptic Clips
         h2 = _make_lane_row("clips", self.clip_h)
         ctk.CTkLabel(
             h2,
@@ -1377,7 +1381,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             anchor="w",
         ).pack(anchor="w")
 
-        # Lane 3: Amplitude Automation
         h3 = _make_lane_row("amp", self.amp_h)
         ctk.CTkLabel(
             h3,
@@ -1398,7 +1401,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             anchor="w",
         ).pack(anchor="w")
 
-        # Lane 4: Frequency Automation
         h4 = _make_lane_row("freq", self.freq_h)
         ctk.CTkLabel(
             h4,
@@ -1721,7 +1723,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
 
         c.configure(bg=bg_low)
 
-        # 1. Lane Backgrounds & Dividers
         lane_bgs = {
             "ruler": bg_high,
             "wave": bg_low,
@@ -1736,7 +1737,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         vis_start = self.view_start_sec
         vis_end = min(self.duration_sec, vis_start + (w / max(1.0, self.px_per_sec)))
 
-        # 2. BPM Beat Grid Lines & Collision-Free Ruler Ticks
         beat_sec = 60.0 / max(40.0, self.bpm_val)
         sub_div = max(1, self.SNAP_DIVISIONS.get(self.snap_var.get(), 1))
         sub_sec = beat_sec / float(sub_div)
@@ -1824,13 +1824,9 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                     dash=(2, 4),
                 )
 
-        # 3. Audio Waveform Lane (+ Optional Stem Reference Overlay)
         self._draw_waveform_lane(c, w, bounds["wave"], vis_start, vis_end, primary, tert_fg, outline_v)
-
-        # 4. Haptic Clips Lane
         self._draw_clips_lane(c, w, bounds["clips"], vis_start, vis_end, primary, on_surf, on_pri)
 
-        # 5. Amplitude Automation Lane (0–100%)
         self._draw_automation_lane(
             canvas=c,
             w=w,
@@ -1844,7 +1840,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             bg_fill=bg_high,
         )
 
-        # 6. Frequency Automation Lane (80–250 Hz with 12-TET Musical Notes)
         self._draw_automation_lane(
             canvas=c,
             w=w,
@@ -1862,7 +1857,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             bg_fill=tert_bg,
         )
 
-        # 7. Resizable Lane Divider Grip Indicators & Active Hover Highlight
         active_div = (
             self._drag_state["lane"]
             if (self._drag_state is not None and self._drag_state.get("type") == "divider")
@@ -1883,7 +1877,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             else:
                 c.create_line(mid_x - 16, div_y, mid_x + 16, div_y, fill=outline, width=2)
 
-        # 8. Playhead Vertical Line & Ruler Handle
         px = self._sec_to_x(self.playhead_sec)
         if -4 <= px <= w + 4:
             play_col = "#FF5252" if self.appearance_mode == "Dark" else "#D32F2F"
@@ -1898,7 +1891,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                 outline="",
             )
 
-        # 9. Live Drag / Hover Tooltip
         if self._hover_tooltip is not None:
             tx, ty, text = self._hover_tooltip
             pad_x = max(40, int(len(text) * 4.2) + 14)
@@ -1914,7 +1906,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             )
             c.create_text(tx, ty, text=text, fill=on_surf, font=("Consolas", 9, "bold"))
 
-        # Update timecode display
         self.time_badge.configure(text=self._format_timecode(self.playhead_sec, self.duration_sec))
         self.clip_count_badge.configure(text=f"{len(self.clips)} Haptic Clips")
 
@@ -2015,14 +2006,11 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             border_col = primary if is_sel else base_col
             border_w = 2.5 if is_sel else 1.2
 
-            # Main clip container rectangle
             c.create_rectangle(x0, y_top, x1, y_bot, fill=fill_col, outline=border_col, width=border_w)
 
-            # Top accent header bar inside clip
             hdr_h = min(18, max(12, int(clip_h * 0.34)))
             c.create_rectangle(x0 + 1, y_top + 1, x1 - 1, y_top + hdr_h, fill=base_col, outline="")
 
-            # Internal tactile shape envelope curve preview (shows real organic contour for Original!)
             inner_w = int(x1 - x0)
             if inner_w >= 8 and clip_h > hdr_h + 6:
                 n_pts = max(8, min(64, inner_w // 2))
@@ -2040,7 +2028,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                 if len(pts) >= 4:
                     c.create_line(*pts, fill=base_col, width=2.0, smooth=(shape != "Original"))
 
-            # Clip header label if wide enough
             if x1 - x0 >= 42:
                 label_txt = f"{shape}"
                 if x1 - x0 >= 156:
@@ -2060,7 +2047,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                     anchor="w",
                 )
 
-            # Resize handles on selected clip
             if is_sel and (x1 - x0) >= 14:
                 c.create_rectangle(x0, y_top + clip_h * 0.3, x0 + 4, y_bot - clip_h * 0.3, fill=primary, outline="")
                 c.create_rectangle(x1 - 4, y_top + clip_h * 0.3, x1, y_bot - clip_h * 0.3, fill=primary, outline="")
@@ -2080,7 +2066,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
     ) -> None:
         top, bot = lane_bounds
 
-        # Horizontal value guide lines
         for val, lbl in guide_labels:
             gy = y_fn(val)
             canvas.create_line(0, gy, w, gy, fill=outline_v, width=1, dash=(3, 5))
@@ -2102,13 +2087,11 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             line_coords.extend([self._sec_to_x(t_s), y_fn(val)])
 
         if len(line_coords) >= 4:
-            # Soft shaded area beneath automation curve
             poly = [line_coords[0], bot - 2, *line_coords, line_coords[-2], bot - 2]
             tint = M3Animator.lerp_hex(bg_fill, line_color, 0.20)
             canvas.create_polygon(*poly, fill=tint, outline="")
             canvas.create_line(*line_coords, fill=line_color, width=2.4)
 
-        # Breakpoint handles
         r = 4.5
         for t_s, val in sorted_pts:
             nx = self._sec_to_x(t_s)
@@ -2125,7 +2108,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
     # MOUSE & DIRECT MANIPULATION HANDLERS
     # ==========================================================================
     def _hit_test_clip(self, x: float, y: float) -> tuple[dict | None, str]:
-        """Returns (clip, zone) where zone is 'left' | 'right' | 'body' | ''."""
         top, bot = self._lane_bounds()["clips"]
         lane_h = bot - top
         pad_y = min(14, max(5, int(lane_h * 0.12)))
@@ -2207,7 +2189,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         cy = float(self.canvas.canvasy(event.y))
         self._hover_tooltip = None
 
-        # Check draggable lane dividers first
         div_lane = self._hit_test_divider(cy)
         if div_lane is not None:
             orig_h = self._get_lane_height(div_lane)
@@ -2489,7 +2470,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
     # CLIP & AUTOMATION INSPECTOR ACTIONS
     # ==========================================================================
     def _insert_clip(self, start_sec: float) -> None:
-        # Manually inserted clips use a synthetic shape (default Punch if brush was Original)
         new_shape = "Punch" if self.brush_shape == "Original" else self.brush_shape
         step = self._snap_step_sec()
         default_dur = step if step >= 0.04 else 0.12
@@ -2519,6 +2499,8 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             ),
             "env_curve": None,
             "orig_env_curve": None,
+            "freq_curve": None,
+            "orig_freq_curve": None,
         }
         self.clips.append(new_clip)
         self.clips.sort(key=lambda c: c["start"])
@@ -2591,6 +2573,8 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             ),
             "env_curve": src.get("env_curve"),
             "orig_env_curve": src.get("orig_env_curve"),
+            "freq_curve": src.get("freq_curve"),
+            "orig_freq_curve": src.get("orig_freq_curve"),
         }
         self.clips.append(pasted)
         self.clips.sort(key=lambda c: c["start"])
@@ -2625,6 +2609,8 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             ),
             "env_curve": src.get("env_curve"),
             "orig_env_curve": src.get("orig_env_curve"),
+            "freq_curve": src.get("freq_curve"),
+            "orig_freq_curve": src.get("orig_freq_curve"),
         }
         self.clips.append(dup)
         self.clips.sort(key=lambda c: c["start"])
@@ -2704,8 +2690,11 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             if clip["shape"] != shape:
                 self._push_undo()
                 clip["shape"] = shape
-                if shape == "Original" and clip.get("orig_env_curve"):
-                    clip["env_curve"] = list(clip["orig_env_curve"])
+                if shape == "Original":
+                    if clip.get("orig_env_curve"):
+                        clip["env_curve"] = list(clip["orig_env_curve"])
+                    if clip.get("orig_freq_curve"):
+                        clip["freq_curve"] = list(clip["orig_freq_curve"])
                 self._redraw_timeline()
                 self.status_lbl.configure(text=f"Shaped clip #{clip['id']} to {shape}.")
         else:
@@ -2778,26 +2767,22 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self._redraw_timeline()
 
     def _bind_shortcuts(self) -> None:
-        # Transport & Deletion
         self.bind("<space>", self._on_space_key)
         self.bind("<Delete>", self._on_delete_key)
         self.bind("<BackSpace>", self._on_delete_key)
         self.bind("<Home>", self._on_home_key)
 
-        # Fine-Nudge (Arrows)
         self.bind("<Left>", self._on_left_key)
         self.bind("<Right>", self._on_right_key)
         self.bind("<Up>", self._on_up_key)
         self.bind("<Down>", self._on_down_key)
 
-        # Undo / Redo (Windows & Linux)
         self.bind("<Control-z>", self._on_undo_key)
         self.bind("<Control-y>", self._on_redo_key)
         self.bind("<Control-Y>", self._on_redo_key)
         self.bind("<Control-Shift-Z>", self._on_redo_key)
         self.bind("<Control-Shift-z>", self._on_redo_key)
 
-        # Clipboard, Quick Edit & Export (Windows & Linux)
         self.bind("<Control-c>", self._on_copy_key)
         self.bind("<Control-C>", self._on_copy_key)
         self.bind("<Control-x>", self._on_cut_key)
@@ -2809,7 +2794,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.bind("<Control-s>", self._on_save_key)
         self.bind("<Control-S>", self._on_save_key)
 
-        # macOS Command equivalents
         if sys.platform == "darwin":
             self.bind("<Command-z>", self._on_undo_key)
             self.bind("<Command-y>", self._on_redo_key)
@@ -3001,7 +2985,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             return
 
         self.playhead_sec = cur
-        # Smooth viewport page-follow during playback
         vis_end = self.view_start_sec + self._visible_duration()
         if self.playhead_sec > vis_end - (self._visible_duration() * 0.08):
             self.view_start_sec = self.playhead_sec - (self._visible_duration() * 0.15)
@@ -3041,7 +3024,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.output_path = chosen
         self._is_exporting = True
         self.export_btn.configure(state="disabled", text="Rendering .OGG...")
-        self.status_lbl.configure(text="Rendering edited clips & automation lanes to ANDROID_HAPTIC=1 OGG...")
+        self.status_lbl.configure(text="Rendering edited clips & pitch slides to ANDROID_HAPTIC=1 OGG...")
 
         clips_snapshot = [_clone_clip(c) for c in self.clips]
         amp_snapshot = [list(p) for p in self.amp_points]
