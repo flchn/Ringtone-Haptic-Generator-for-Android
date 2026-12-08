@@ -2,8 +2,8 @@
 # RINGTONE HAPTIC GENERATOR FOR ANDROID v1.0.0 — dsp.py
 # Hardware-agnostic htdemucs stem separation (NVIDIA CUDA, AMD ROCm, Intel XPU,
 # Apple MPS, CPU), 3-stream HPSS sustain & swell DSP synthesis, Pizzicato/Tail
-# shaping, Dynamic LRA carrier (160Hz Locked | 140-180Hz | 80-250Hz Wideband),
-# Organic Envelope Sequencer transcription, and chunked ANDROID_HAPTIC=1 OGG export.
+# shaping, expressive musical log-pitch LRA carrier + transient pitch-drop,
+# Organic Envelope + Pitch-Slide Sequencer transcription, and OGG export.
 # ==============================================================================
 
 import os
@@ -144,17 +144,8 @@ class HapticAudioProcessor:
     # ==========================================================================
     @staticmethod
     def get_compute_device() -> tuple[str, str]:
-        """
-        Detects the best available PyTorch compute backend across:
-        - NVIDIA CUDA (torch.cuda without ROCm HIP)
-        - AMD ROCm (torch.cuda with torch.version.hip)
-        - Intel XPU (torch.xpu)
-        - Apple Silicon MPS (torch.backends.mps)
-        - CPU Fallback
-        """
         py_tag = f"Py {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 
-        # 1. NVIDIA CUDA or AMD ROCm
         if torch.cuda.is_available():
             hip_ver = getattr(torch.version, "hip", None)
             try:
@@ -173,7 +164,6 @@ class HapticAudioProcessor:
             cuda_ver = getattr(torch.version, "cuda", None) or "12.x"
             return "cuda", f"{py_tag} • NVIDIA CUDA {cuda_ver} • {device_name}{vram_str}"
 
-        # 2. Intel XPU (Arc / Core Ultra / Data Center GPU)
         if hasattr(torch, "xpu") and torch.xpu.is_available():
             try:
                 device_name = torch.xpu.get_device_name(0)
@@ -187,16 +177,13 @@ class HapticAudioProcessor:
                 vram_str = ""
             return "xpu", f"{py_tag} • Intel XPU • {device_name}{vram_str}"
 
-        # 3. Apple Silicon MPS (Metal Performance Shaders)
         if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
             return "mps", f"{py_tag} • Apple Silicon MPS (Metal)"
 
-        # 4. Universal CPU Fallback
         return "cpu", f"{py_tag} • CPU Mode (No GPU Accelerator Detected)"
 
     @staticmethod
     def _clear_device_cache(device: str) -> None:
-        """Safely clears backend accelerator memory caches without raising."""
         try:
             if device == "cuda" and torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -213,10 +200,6 @@ class HapticAudioProcessor:
     # ==========================================================================
     @classmethod
     def _decode_audio_stereo_native(cls, file_path: str) -> tuple[np.ndarray, int]:
-        """
-        Decodes the input audio file strictly ONCE into a (2, N) float32 stereo
-        NumPy array at its native sample rate (or TARGET_SR via FFmpeg fallback).
-        """
         try:
             data, sr = sf.read(file_path, dtype="float32", always_2d=True)
             if data.shape[1] == 1:
@@ -242,7 +225,6 @@ class HapticAudioProcessor:
 
     @staticmethod
     def _resample_stereo(stereo: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-        """Resamples a (2, N) float32 stereo array in memory using polyphase filtering."""
         if orig_sr == target_sr:
             return stereo
         g = math.gcd(int(orig_sr), int(target_sr))
@@ -262,11 +244,6 @@ class HapticAudioProcessor:
         target_sr: int,
         num_target_samples: int,
     ) -> np.ndarray:
-        """
-        Runs htdemucs on the already-decoded audio buffer (resampled in memory
-        to the model's native sample rate) with backend-safe apply_model execution,
-        automatic CPU fallback on unsupported accelerator ops, and safe cache clearing.
-        """
         if cls._cached_htdemucs_model is None:
             model = get_model("htdemucs")
             model.eval()
@@ -278,9 +255,6 @@ class HapticAudioProcessor:
         wav_stereo = cls._resample_stereo(stereo_native, orig_sr=native_sr, target_sr=model_sr)
 
         active_device = device
-        sources = None
-        wav_tensor = None
-        wav_norm = None
 
         def _run_on_device(dev: str):
             model.to(dev)
@@ -352,7 +326,6 @@ class HapticAudioProcessor:
         selected_stems: list[str],
         status_callback: Callable[[str], None],
     ) -> tuple[np.ndarray, np.ndarray, str]:
-        """Shared Step 1 + Step 2 pipeline: single-pass decode + in-memory stem separation."""
         if not selected_stems:
             raise ValueError("At least one stem must be selected as a haptic reference.")
 
@@ -383,7 +356,7 @@ class HapticAudioProcessor:
         return y_orig_mono, y_ref_mix, device_desc
 
     # ==========================================================================
-    # 3-STREAM HPSS HAPTIC SYNTHESIS & WIDEBAND COMPENSATION
+    # 3-STREAM HPSS HAPTIC SYNTHESIS & EXPRESSIVE LOG-PITCH LRA CARRIER
     # ==========================================================================
     @staticmethod
     def _apply_velocity_compressor(env: np.ndarray, mode: str) -> np.ndarray:
@@ -414,10 +387,6 @@ class HapticAudioProcessor:
         tail_enabled: bool,
         tail_ms: float,
     ) -> np.ndarray:
-        """
-        - tail_enabled == False (Off): Proper Pizzicato (0ms artificial tail).
-        - tail_enabled == True  (On):  Asymmetric exponential release with time constant `tail_ms`.
-        """
         if not tail_enabled or tail_ms <= 1.0:
             return frame_env
 
@@ -438,12 +407,6 @@ class HapticAudioProcessor:
 
     @staticmethod
     def _compute_wideband_compensation(inst_freq: np.ndarray) -> np.ndarray:
-        """
-        Gentle LRA off-resonance amplitude compensation for Wideband (80–250 Hz):
-        - 120–200 Hz: 1.00x (near the 160 Hz mechanical resonance peak)
-        - Below 120 Hz down to 80 Hz: smooth boost up to 1.28x for rich sub-bass rumble
-        - Above 200 Hz up to 250 Hz: smooth boost up to 1.25x for crisp high-frequency taps
-        """
         low_boost = np.where(inst_freq < 120.0, ((120.0 - inst_freq) / 40.0) * 0.28, 0.0)
         high_boost = np.where(inst_freq > 200.0, ((inst_freq - 200.0) / 50.0) * 0.25, 0.0)
         return np.clip(1.0 + low_boost + high_boost, 1.0, 1.30)
@@ -456,42 +419,73 @@ class HapticAudioProcessor:
         hop_length: int,
         min_frames: int,
         lra_cfg: dict,
+        onset_perc: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Returns (carrier_wave, inst_freq_samples, freq_frames) for Off (160Hz Locked),
-        On (140–180Hz Dynamic), or Max (80–250Hz Wideband).
+        Expressive Musical Pitch-Slide Carrier:
+        - Off: Strictly locked to 160 Hz.
+        - On / Max: Uses n_fft=2048 logarithmic (musical) spectral centroid
+          plus a lively ~65ms transient pitch-drop sweep on percussive hits so
+          beats and bass/synth phrases glide expressively instead of sitting flat.
         """
         num_samples = len(y_ref)
         min_hz = float(lra_cfg["min_hz"])
         max_hz = float(lra_cfg["max_hz"])
+        span_hz = max_hz - min_hz
 
-        if not lra_cfg["dynamic"] or abs(max_hz - min_hz) < 1e-3:
+        if not lra_cfg["dynamic"] or abs(span_hz) < 1e-3:
             t = np.arange(num_samples, dtype=np.float64) / float(sr)
             inst_freq = np.full(num_samples, 160.0, dtype=np.float64)
             freq_frames = np.full(min_frames, 160.0, dtype=np.float64)
             return np.sin(2.0 * np.pi * 160.0 * t), inst_freq, freq_frames
 
+        # 1. Higher bass/mid resolution (n_fft=2048) + musical log-frequency mapping
         centroid = librosa.feature.spectral_centroid(
-            y=y_ref, sr=sr, n_fft=1024, hop_length=hop_length
+            y=y_ref, sr=sr, n_fft=2048, hop_length=hop_length
         )[0][:min_frames]
+        log_c = np.log2(np.maximum(centroid, 45.0))
 
         active_mask = centroid > 1e-3
         if np.any(active_mask):
-            c_low = float(np.percentile(centroid[active_mask], 10))
-            c_high = float(np.percentile(centroid[active_mask], 90))
+            c_low = float(np.percentile(log_c[active_mask], 5))
+            c_high = float(np.percentile(log_c[active_mask], 95))
         else:
-            c_low, c_high = 200.0, 2500.0
+            c_low, c_high = math.log2(140.0), math.log2(2400.0)
 
-        span = max(100.0, c_high - c_low)
-        norm_c = np.clip((centroid - c_low) / span, 0.0, 1.0)
-        freq_frames = min_hz + ((max_hz - min_hz) * norm_c)
+        log_span = max(0.35, c_high - c_low)
+        norm_c = np.clip((log_c - c_low) / log_span, 0.0, 1.0)
+        # Gentle S-curve contrast keeps slides vibrant across the full min..max span
+        norm_c = np.clip(0.5 - 0.5 * np.cos(np.pi * norm_c), 0.0, 1.0)
+
+        # 2. Lively transient pitch-drop on percussive attacks (crisp snap -> warm drop)
+        if onset_perc is not None and len(onset_perc) >= min_frames:
+            frame_rate = sr / float(hop_length)
+            attack_impulse = np.maximum(0.0, np.diff(onset_perc[:min_frames], prepend=onset_perc[0]))
+            decay_frames = max(1.0, 0.065 * frame_rate)
+            alpha = float(np.exp(-1.0 / decay_frames))
+            pitch_kick = np.empty(min_frames, dtype=np.float64)
+            s_val = 0.0
+            for i, imp in enumerate(attack_impulse):
+                s_val = max(float(imp), s_val * alpha)
+                pitch_kick[i] = s_val
+            if np.max(pitch_kick) > 1e-4:
+                pitch_kick = np.clip(pitch_kick / max(0.35, float(np.percentile(pitch_kick, 98))), 0.0, 1.0)
+            # Base melodic/timbral contour (78% span) + crisp attack pitch-drop boost (up to 28% span)
+            freq_frames = np.clip(
+                min_hz + (0.78 * span_hz * norm_c) + (0.28 * span_hz * pitch_kick),
+                min_hz,
+                max_hz,
+            )
+        else:
+            freq_frames = min_hz + (span_hz * norm_c)
 
         frame_times = librosa.frames_to_samples(np.arange(len(freq_frames)), hop_length=hop_length)
         inst_freq = np.interp(np.arange(num_samples), frame_times, freq_frames)
 
         nyquist = 0.5 * float(sr)
-        if num_samples > 24 and nyquist > 20.0:
-            b_f, a_f = scipy.signal.butter(2, 12.0 / nyquist, btype="low")
+        if num_samples > 24 and nyquist > 24.0:
+            # 18 Hz smoothing preserves snappy 40-60ms pitch slides while eliminating step noise
+            b_f, a_f = scipy.signal.butter(2, 18.0 / nyquist, btype="low")
             inst_freq = np.clip(scipy.signal.filtfilt(b_f, a_f, inst_freq), min_hz, max_hz)
         else:
             inst_freq = np.clip(inst_freq, min_hz, max_hz)
@@ -513,14 +507,6 @@ class HapticAudioProcessor:
         tail_ms: float,
         lra_cfg: dict,
     ) -> dict:
-        """
-        Shared 3-Stream HPSS Haptic Analysis & Synthesis Engine:
-        1. Percussive Transients (Crisp taps & attacks via HPSS percussive component)
-        2. Harmonic Sustain Body (Continuous vibration for held notes)
-        3. Swell & Micro-Detail Detector (Tracks crescendos, risers, vibrato & spectral flux)
-        Returns the synthesized haptic waveform plus all intermediate frame streams for
-        sequencer transcription.
-        """
         hop_length = 256
         frame_rate = sr / float(hop_length)
 
@@ -570,7 +556,6 @@ class HapticAudioProcessor:
         )
         shaped_hits = np.power(np.clip(gated_hits, 0.0, 1.0), sharpness) * sens_cfg["hit_weight"]
 
-        # Apply Pizzicato (0ms) or Adjustable Tail (tail_ms) to Percussive Hits
         tailed_hits = cls._apply_tail_release(
             shaped_hits, frame_rate=frame_rate, tail_enabled=tail_enabled, tail_ms=tail_ms
         )
@@ -588,16 +573,13 @@ class HapticAudioProcessor:
         )
         shaped_sustain = np.power(np.clip(gated_sustain, 0.0, 1.0), 0.85) * sens_cfg["sustain_weight"]
 
-        # Merge Percussive Hits and Continuous Harmonic Sustain/Swells
         merged_frames = np.maximum(tailed_hits, shaped_sustain)
         if len(merged_frames) > 0 and np.max(merged_frames) > 1e-5:
             merged_frames = merged_frames / np.max(merged_frames)
             merged_frames = np.tanh(merged_frames * drive) / np.tanh(drive)
 
-        # Apply Velocity Compressor
         compressed_frames = cls._apply_velocity_compressor(merged_frames, mode=compressor_mode)
 
-        # Upsample to 48kHz audio rate and low-pass smooth at 35Hz
         frame_times = librosa.frames_to_samples(np.arange(min_frames), hop_length=hop_length)
         sample_indices = np.arange(len(y_ref))
         envelope = np.interp(sample_indices, frame_times, compressed_frames)
@@ -616,9 +598,9 @@ class HapticAudioProcessor:
             hop_length=hop_length,
             min_frames=min_frames,
             lra_cfg=lra_cfg,
+            onset_perc=onset_perc,
         )
 
-        # Gentle off-resonance amplitude compensation for Wideband ("Max": 80–250 Hz)
         if lra_cfg.get("wideband_comp", False):
             comp_gain = cls._compute_wideband_compensation(inst_freq)
             compensated_envelope = np.clip(scaled_envelope * comp_gain, 0.0, 0.98)
@@ -641,11 +623,10 @@ class HapticAudioProcessor:
         }
 
     # ==========================================================================
-    # SEQUENCER TRANSCRIPTION (ORGANIC ENVELOPE PRESERVATION + GHOST NOTES)
+    # SEQUENCER TRANSCRIPTION (ORGANIC AMPLITUDE + FAST PITCH-SLIDE CURVES)
     # ==========================================================================
     @staticmethod
     def _estimate_bpm(y_ref: np.ndarray, sr: int) -> float:
-        """Estimates musical BPM safely across librosa versions with 120 BPM fallback."""
         try:
             tempo, _ = librosa.beat.beat_track(y=y_ref, sr=sr)
             bpm_val = float(np.atleast_1d(tempo)[0])
@@ -663,10 +644,10 @@ class HapticAudioProcessor:
         lra_cfg: dict,
     ) -> tuple[list[dict], dict[str, list[tuple[float, float]]]]:
         """
-        Transcribes the 3-stream HPSS analysis into editable DAW clips that
-        preserve each hit's REAL organic HPSS envelope (`shape='Original'` +
-        `env_curve`) including subtle ghost taps, double-attacks, and groove
-        texture—while remaining 100% movable, resizable, and reshapable.
+        Transcribes the 3-stream HPSS analysis into editable DAW clips preserving:
+        - Real organic amplitude contour (`env_curve`) including ghost taps
+        - Real fast pitch slides (`freq_curve` + per-clip `frequency`) on top of
+          a clean macro Frequency Automation lane (`freq_points`)
         """
         comp = analysis["compressed_frames"]
         hits = analysis["tailed_hits"]
@@ -681,11 +662,33 @@ class HapticAudioProcessor:
                 "frequency": [(0.0, 160.0), (duration_sec, 160.0)],
             }
 
-        # 1. Low activity floor (0.015) keeps subtle playful ghost taps between beats!
+        # 1. Build clean macro automation lanes first so clips can store fast residual slides
+        n_auto = max(2, min(96, int(round(duration_sec / 0.55)) + 1))
+        auto_times = np.linspace(0.0, duration_sec, n_auto)
+        amp_points: list[tuple[float, float]] = [(round(float(t), 3), round(ceiling, 3)) for t in auto_times]
+
+        is_dynamic_freq = bool(lra_cfg["dynamic"])
+        if not is_dynamic_freq:
+            freq_points = [(0.0, 160.0), (round(duration_sec, 3), 160.0)]
+            macro_freq_frames = np.full(n_frames, 160.0, dtype=np.float64)
+        else:
+            f_times_all = np.linspace(0.0, duration_sec, n_frames)
+            f_macro_smooth = scipy.ndimage.uniform_filter1d(
+                freq_frames, size=max(3, int(round(0.45 * frame_rate)))
+            )
+            sampled_freqs = np.interp(auto_times, f_times_all, f_macro_smooth)
+            freq_points = [
+                (round(float(t), 3), round(float(np.clip(hz, 80.0, 250.0)), 1))
+                for t, hz in zip(auto_times, sampled_freqs)
+            ]
+            macro_freq_frames = np.interp(
+                f_times_all, [p[0] for p in freq_points], [p[1] for p in freq_points]
+            )
+
+        # 2. Detect active haptic regions (0.015 threshold preserves ghost taps!)
         active = comp > 0.015
         min_gap_frames = max(1, int(round(0.012 * frame_rate)))
 
-        # Close only ultra-tiny micro-dropouts (< 12ms) so rhythmic gaps stay crisp
         closed = active.copy()
         idx = 0
         while idx < n_frames:
@@ -698,8 +701,6 @@ class HapticAudioProcessor:
             else:
                 idx += 1
 
-        # Split long sustained spans only at strong rhythmic re-attacks (min ~110ms apart)
-        # so double-attacks stay organically grouped inside a groove instead of getting over-chopped
         min_peak_dist = max(2, int(round(0.11 * frame_rate)))
         peaks, _ = scipy.signal.find_peaks(hits, height=0.28, distance=min_peak_dist, prominence=0.18)
         peak_set = set(int(p) for p in peaks)
@@ -724,7 +725,7 @@ class HapticAudioProcessor:
                 if b1 - b0 >= 2:
                     raw_segments.append((b0, b1))
 
-        # Build clips with their TRUE normalized HPSS envelope curve preserved!
+        # 3. Build clips preserving both organic amplitude AND fast pitch slides!
         clips: list[dict] = []
         for s_f, e_f in raw_segments:
             t_start = float(s_f / frame_rate)
@@ -736,7 +737,6 @@ class HapticAudioProcessor:
             seg_comp = comp[s_f:e_f]
             peak_amp = float(np.clip(np.max(seg_comp), 0.02, 1.0))
 
-            # Sample the exact organic micro-dynamics (up to 96 points per clip)
             norm_seg = np.clip(seg_comp / max(1e-5, peak_amp), 0.0, 1.0)
             n_curve = max(8, min(96, len(norm_seg)))
             if len(norm_seg) != n_curve:
@@ -747,40 +747,41 @@ class HapticAudioProcessor:
                 curve_pts = norm_seg
             env_curve = [round(float(v), 4) for v in curve_pts]
 
+            # Preserve exact fast pitch slides relative to the macro Frequency Automation lane
+            if is_dynamic_freq:
+                seg_res = freq_frames[s_f:e_f] - macro_freq_frames[s_f:e_f]
+                mean_res = float(np.mean(seg_res))
+                clip_base_freq = float(np.clip(160.0 + mean_res, 80.0, 250.0))
+                delta_hz = seg_res - (clip_base_freq - 160.0)
+                if len(delta_hz) != n_curve:
+                    x_in_f = np.linspace(0.0, 1.0, len(delta_hz), dtype=np.float64)
+                    x_out_f = np.linspace(0.0, 1.0, n_curve, dtype=np.float64)
+                    f_pts = np.interp(x_out_f, x_in_f, delta_hz)
+                else:
+                    f_pts = delta_hz
+                freq_curve = [round(float(v), 2) for v in f_pts]
+            else:
+                clip_base_freq = 160.0
+                freq_curve = None
+
             clips.append(
                 {
                     "start": round(t_start, 4),
                     "duration": round(t_dur, 4),
                     "shape": "Original",
                     "amplitude": round(peak_amp, 3),
-                    "frequency": 160.0,  # Frequency automation lane drives base LRA curve
+                    "frequency": round(clip_base_freq, 1),
                     "env_curve": env_curve,
                     "orig_env_curve": list(env_curve),
+                    "freq_curve": freq_curve,
+                    "orig_freq_curve": list(freq_curve) if freq_curve is not None else None,
                 }
             )
 
-        # Viewport-virtualized canvas handles dense tracks smoothly (cap at 2000 clips)
         if len(clips) > 2000:
             clips.sort(key=lambda c: c["amplitude"] * min(0.4, c["duration"]), reverse=True)
             clips = clips[:2000]
             clips.sort(key=lambda c: c["start"])
-
-        # 2. Build clean Amplitude Automation breakpoints (macro velocity ceiling curve)
-        n_auto = max(2, min(48, int(round(duration_sec / 0.65)) + 1))
-        auto_times = np.linspace(0.0, duration_sec, n_auto)
-        amp_points: list[tuple[float, float]] = [(round(float(t), 3), round(ceiling, 3)) for t in auto_times]
-
-        # 3. Build Frequency Automation breakpoints from transcribed spectral centroid curve
-        if not lra_cfg["dynamic"]:
-            freq_points = [(0.0, 160.0), (round(duration_sec, 3), 160.0)]
-        else:
-            f_times_all = np.linspace(0.0, duration_sec, n_frames)
-            f_smooth = scipy.ndimage.uniform_filter1d(freq_frames, size=max(3, int(round(0.18 * frame_rate))))
-            sampled_freqs = np.interp(auto_times, f_times_all, f_smooth)
-            freq_points = [
-                (round(float(t), 3), round(float(np.clip(hz, 80.0, 250.0)), 1))
-                for t, hz in zip(auto_times, sampled_freqs)
-            ]
 
         return clips, {"amplitude": amp_points, "frequency": freq_points}
 
@@ -797,7 +798,6 @@ class HapticAudioProcessor:
         if num_samples <= 1:
             return np.ones(max(1, num_samples), dtype=np.float32)
 
-        # Organic transcribed envelope: preserves real audio double-hits, ripples & groove!
         if shape == "Original" and env_curve is not None and len(env_curve) >= 2:
             src = np.asarray(env_curve, dtype=np.float64)
             x_src = np.linspace(0.0, 1.0, len(src), dtype=np.float64)
@@ -842,7 +842,6 @@ class HapticAudioProcessor:
             )
             return np.clip(env, 0.0, 1.0).astype(np.float32)
 
-        # Rumble: lively dual-modulated tactile texture with clean edge ramps
         ramp = max(1, min(num_samples // 4, int(round(0.008 * sr))))
         env = np.ones(num_samples, dtype=np.float64)
         env[:ramp] = np.linspace(0.0, 1.0, ramp, endpoint=True)
@@ -850,6 +849,33 @@ class HapticAudioProcessor:
         t_local = np.arange(num_samples, dtype=np.float64) / float(sr)
         texture = 0.84 + 0.10 * np.sin(2.0 * np.pi * 15.0 * t_local) + 0.06 * np.sin(2.0 * np.pi * 27.0 * t_local)
         return np.clip(env * texture, 0.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def _build_clip_freq_delta(
+        num_samples: int,
+        shape: str,
+        freq_curve: list[float] | None = None,
+    ) -> np.ndarray:
+        """Generates sample-accurate Hz pitch-slide deltas for Original or synthetic clips."""
+        if num_samples <= 1:
+            return np.zeros(max(1, num_samples), dtype=np.float64)
+
+        if shape == "Original" and freq_curve is not None and len(freq_curve) >= 2:
+            src = np.asarray(freq_curve, dtype=np.float64)
+            x_src = np.linspace(0.0, 1.0, len(src), dtype=np.float64)
+            x_dst = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
+            return np.interp(x_dst, x_src, src)
+
+        u = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
+        if shape == "Click":
+            return 28.0 * np.exp(-7.5 * u)
+        if shape == "Punch":
+            return 24.0 * np.exp(-5.0 * u) - 12.0 * u
+        if shape == "Swell":
+            return -16.0 + 38.0 * np.power(u, 1.25)
+        if shape == "Rumble":
+            return 6.0 * np.sin(2.0 * np.pi * 2.5 * u)
+        return np.zeros(num_samples, dtype=np.float64)
 
     @classmethod
     def _write_haptic_ogg(
@@ -859,7 +885,6 @@ class HapticAudioProcessor:
         sr: int,
         output_path: str,
     ) -> None:
-        """Streams 2-channel [Mono Audio, Mono Haptic] to OGG Vorbis with ANDROID_HAPTIC=1."""
         total_frames = min(len(mono_audio), len(haptic_wave))
         multichannel_audio = np.ascontiguousarray(
             np.column_stack([mono_audio[:total_frames], haptic_wave[:total_frames]]),
@@ -895,17 +920,13 @@ class HapticAudioProcessor:
         apply_wideband_comp: bool = True,
         status_callback: Callable[[str], None] | None = None,
     ) -> None:
-        """
-        Renders edited sequencer clips + Amplitude (0–100%) & Frequency (80–250 Hz)
-        automation lanes directly into a final 2-channel ANDROID_HAPTIC=1 OGG Vorbis file.
-        """
         mono_arr = np.asarray(mono_audio, dtype=np.float32).reshape(-1)
         num_samples = len(mono_arr)
         if num_samples == 0:
             raise ValueError("Cannot export empty audio buffer.")
 
         if status_callback:
-            status_callback("Rendering edited haptic clips & automation lanes...")
+            status_callback("Rendering edited haptic clips & pitch slides...")
 
         clip_env = np.zeros(num_samples, dtype=np.float32)
         freq_offset_num = np.zeros(num_samples, dtype=np.float64)
@@ -932,7 +953,8 @@ class HapticAudioProcessor:
             env = cls._build_clip_shape_envelope(n_clip, sr, shape, clip.get("env_curve")) * amp
             clip_env[s_idx:e_idx] = np.maximum(clip_env[s_idx:e_idx], env)
 
-            offset = freq - 160.0
+            freq_delta = cls._build_clip_freq_delta(n_clip, shape, clip.get("freq_curve"))
+            offset = (freq - 160.0) + freq_delta
             freq_offset_num[s_idx:e_idx] += env.astype(np.float64) * offset
             freq_offset_den[s_idx:e_idx] += env.astype(np.float64)
 
@@ -970,7 +992,7 @@ class HapticAudioProcessor:
             b_env, a_env = scipy.signal.butter(2, 38.0 / nyquist, btype="low")
             final_env = np.clip(scipy.signal.filtfilt(b_env, a_env, final_env), 0.0, 1.0)
 
-            b_frq, a_frq = scipy.signal.butter(2, 16.0 / nyquist, btype="low")
+            b_frq, a_frq = scipy.signal.butter(2, 18.0 / nyquist, btype="low")
             inst_freq = np.clip(scipy.signal.filtfilt(b_frq, a_frq, inst_freq), 80.0, 250.0)
 
         if apply_wideband_comp:
@@ -1007,7 +1029,6 @@ class HapticAudioProcessor:
         lra_dynamic_mode: str,
         status_callback: Callable[[str], None],
     ) -> None:
-        """Direct one-click '✦ Generate' pipeline: decode -> separate -> synthesize -> export .ogg."""
         sens = cls.SENSITIVITY_PRESETS.get(sensitivity_name, cls.SENSITIVITY_PRESETS["Balanced"])
         vel = cls.VELOCITY_PRESETS.get(velocity_name, cls.VELOCITY_PRESETS["Default"])
         lra_cfg = cls.LRA_DYNAMIC_PRESETS.get(lra_dynamic_mode, cls.LRA_DYNAMIC_PRESETS["Off"])
@@ -1023,7 +1044,7 @@ class HapticAudioProcessor:
         freq_desc = lra_cfg["badge"]
 
         status_callback(
-            f"Step 3/5 • Synthesizing HPSS sustain, swells & hits ({tail_label} | {freq_desc})..."
+            f"Step 3/5 • Synthesizing HPSS sustain, swells & pitch slides ({tail_label} | {freq_desc})..."
         )
         analysis = cls._analyze_hpss_streams(
             y_ref=y_ref_mix,
@@ -1064,11 +1085,6 @@ class HapticAudioProcessor:
         lra_dynamic_mode: str,
         status_callback: Callable[[str], None],
     ) -> dict:
-        """
-        '✎ Generate & Edit' pipeline: runs single-pass decode, in-memory htdemucs
-        separation, HPSS synthesis, BPM estimation, and transcribes results into
-        organic-envelope clips + Amplitude/Frequency automation lanes for `sequencer.py`.
-        """
         sens = cls.SENSITIVITY_PRESETS.get(sensitivity_name, cls.SENSITIVITY_PRESETS["Balanced"])
         vel = cls.VELOCITY_PRESETS.get(velocity_name, cls.VELOCITY_PRESETS["Default"])
         lra_cfg = cls.LRA_DYNAMIC_PRESETS.get(lra_dynamic_mode, cls.LRA_DYNAMIC_PRESETS["Off"])
@@ -1080,7 +1096,7 @@ class HapticAudioProcessor:
         )
 
         freq_desc = lra_cfg["badge"]
-        status_callback(f"Step 3/4 • Analyzing HPSS hits, sustain & swells ({freq_desc})...")
+        status_callback(f"Step 3/4 • Analyzing HPSS hits, sustain & pitch slides ({freq_desc})...")
         analysis = cls._analyze_hpss_streams(
             y_ref=y_ref_mix,
             sr=cls.TARGET_SR,
@@ -1094,7 +1110,7 @@ class HapticAudioProcessor:
             lra_cfg=lra_cfg,
         )
 
-        status_callback("Step 4/4 • Transcribing organic HPSS envelopes into DAW clips & BPM grid...")
+        status_callback("Step 4/4 • Transcribing organic envelopes & pitch slides into DAW clips...")
         duration_sec = len(y_orig_mono) / float(cls.TARGET_SR)
         detected_bpm = cls._estimate_bpm(y_ref_mix, cls.TARGET_SR)
         clips, automation = cls._transcribe_to_sequencer_data(
