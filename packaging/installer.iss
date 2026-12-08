@@ -19,6 +19,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequiredOverridesAllowed=dialog
 WizardStyle=modern
+RedirectionGuard=no
 
 [Files]
 Source: "..\dist\RingtoneHapticGenerator\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

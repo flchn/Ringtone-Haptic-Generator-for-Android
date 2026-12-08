@@ -7,7 +7,7 @@
 
     <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
     <MediaTemplate EmbedCab="yes" />
-    <Icon Id="AppIcon.ico" SourceFile="assets\icon.ico" />
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -19,7 +19,7 @@
     </StandardDirectory>
 
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
-      <Files Include="dist\RingtoneHapticGenerator\**" />
+      <Files Include="$(var.DistDir)\**" />
     </ComponentGroup>
 
     <ComponentGroup Id="Shortcuts" Directory="AppMenuFolder">
