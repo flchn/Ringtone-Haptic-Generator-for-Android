@@ -306,7 +306,6 @@ class HapticAudioProcessor:
         except (RuntimeError, NotImplementedError):
             if active_device == "cpu":
                 raise
-            # Safely clear accelerator cache and fall back to CPU if backend op fails (e.g., MPS/XPU STFT edge cases)
             cls._clear_device_cache(active_device)
             active_device = "cpu"
             sources, wav_tensor, wav_norm = _run_on_device("cpu")
@@ -671,7 +670,6 @@ class HapticAudioProcessor:
         comp = analysis["compressed_frames"]
         hits = analysis["tailed_hits"]
         sustain = analysis["shaped_sustain"]
-        swell = analysis["swell_env"]
         freq_frames = analysis["freq_frames"]
         frame_rate = float(analysis["frame_rate"])
         ceiling = float(analysis["ceiling"])
@@ -726,7 +724,7 @@ class HapticAudioProcessor:
                 if b1 - b0 >= 2:
                     raw_segments.append((b0, b1))
 
-        # Classify each segment into Click, Punch, Swell, or Rumble
+        # Classify each segment into Click, Punch, Swell, or Rumble using true envelope geometry
         clips: list[dict] = []
         for s_f, e_f in raw_segments:
             t_start = float(s_f / frame_rate)
@@ -738,20 +736,44 @@ class HapticAudioProcessor:
             seg_comp = comp[s_f:e_f]
             seg_hits = hits[s_f:e_f]
             seg_sus = sustain[s_f:e_f]
-            seg_swl = swell[s_f:e_f]
 
             peak_amp = float(np.clip(np.max(seg_comp), 0.12, 1.0))
             hit_score = float(np.max(seg_hits))
+            hit_start = float(np.max(seg_hits[: max(1, len(seg_hits) // 3)]))
             sus_score = float(np.mean(seg_sus))
-            swell_score = float(np.mean(seg_swl))
-            peak_pos_ratio = float(np.argmax(seg_comp)) / max(1.0, float(len(seg_comp) - 1))
 
-            if t_dur <= 0.075 and hit_score >= sus_score:
+            n_seg = len(seg_comp)
+            peak_idx = int(np.argmax(seg_comp))
+            peak_pos_ratio = float(peak_idx) / max(1.0, float(n_seg - 1))
+
+            third = max(1, n_seg // 3)
+            early_mean = float(np.mean(seg_comp[:third]))
+            late_mean = float(np.mean(seg_comp[third:]))
+            start_level = float(np.mean(seg_comp[: max(1, min(3, n_seg))]))
+            tail_level = float(np.mean(seg_comp[-max(1, min(3, n_seg)) :]))
+
+            # 1. Click: very short, crisp percussive transient
+            if t_dur <= 0.085 and hit_score >= sus_score * 0.75:
                 shape = "Click"
-            elif t_dur <= 0.22 and hit_score >= sus_score * 0.90:
-                shape = "Punch"
-            elif (peak_pos_ratio >= 0.48 and swell_score >= 0.18) or (swell_score > sus_score * 0.65 and t_dur >= 0.16):
+            # 2. Swell: genuine crescendo (starts softer, ramps up to a mid/late peak, not a sharp initial hit)
+            elif (
+                t_dur >= 0.18
+                and peak_pos_ratio >= 0.42
+                and start_level <= peak_amp * 0.62
+                and late_mean >= early_mean * 1.12
+                and hit_start < peak_amp * 0.75
+            ):
                 shape = "Swell"
+            # 3. Punch: front-loaded impact & decay (kicks, snares, synth stabs up to 420ms)
+            elif (
+                t_dur <= 0.42
+                and (
+                    (peak_pos_ratio <= 0.35 and hit_start >= sus_score * 0.65)
+                    or (early_mean >= late_mean * 1.18 and tail_level <= peak_amp * 0.65)
+                )
+            ):
+                shape = "Punch"
+            # 4. Rumble: sustained held notes, bass bodies & steady plateaus
             else:
                 shape = "Rumble"
 
