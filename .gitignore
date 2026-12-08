@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+bin/
+build/
+dist/
+release_out/
+dmg_stage/
+AppDir/
+*.spec
+assets/icon.ico
+assets/icon.icns

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Ringtone Haptic Generator
+Comment=Generate Android LRA Haptic Ringtones
+Exec=/opt/ringtone-haptic-generator/RingtoneHapticGenerator
+Icon=ringtone-haptic-generator
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;
