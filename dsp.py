@@ -3,7 +3,7 @@
 # Hardware-agnostic htdemucs stem separation (NVIDIA CUDA, AMD ROCm, Intel XPU,
 # Apple MPS, CPU), 3-stream HPSS sustain & swell DSP synthesis, Pizzicato/Tail
 # shaping, Dynamic LRA carrier (160Hz Locked | 140-180Hz | 80-250Hz Wideband),
-# Sequencer clip/automation transcription, and chunked ANDROID_HAPTIC=1 OGG export.
+# Organic Envelope Sequencer transcription, and chunked ANDROID_HAPTIC=1 OGG export.
 # ==============================================================================
 
 import os
@@ -137,7 +137,7 @@ class HapticAudioProcessor:
         "Vocals": "vocals",
     }
 
-    VALID_CLIP_SHAPES = ("Click", "Punch", "Swell", "Rumble")
+    VALID_CLIP_SHAPES = ("Original", "Click", "Punch", "Swell", "Rumble")
 
     # ==========================================================================
     # PLATFORM-AGNOSTIC HARDWARE COMPUTE DETECTION & MEMORY CLEANUP
@@ -641,7 +641,7 @@ class HapticAudioProcessor:
         }
 
     # ==========================================================================
-    # SEQUENCER TRANSCRIPTION (HPSS STREAMS -> EDITABLE CLIPS & AUTOMATION)
+    # SEQUENCER TRANSCRIPTION (ORGANIC ENVELOPE PRESERVATION + GHOST NOTES)
     # ==========================================================================
     @staticmethod
     def _estimate_bpm(y_ref: np.ndarray, sr: int) -> float:
@@ -663,13 +663,13 @@ class HapticAudioProcessor:
         lra_cfg: dict,
     ) -> tuple[list[dict], dict[str, list[tuple[float, float]]]]:
         """
-        Transcribes the 3-stream HPSS analysis into discrete editable DAW clips
-        (Click, Punch, Swell, Rumble) and simplified Amplitude & Frequency
-        automation breakpoints for `sequencer.py`.
+        Transcribes the 3-stream HPSS analysis into editable DAW clips that
+        preserve each hit's REAL organic HPSS envelope (`shape='Original'` +
+        `env_curve`) including subtle ghost taps, double-attacks, and groove
+        texture—while remaining 100% movable, resizable, and reshapable.
         """
         comp = analysis["compressed_frames"]
         hits = analysis["tailed_hits"]
-        sustain = analysis["shaped_sustain"]
         freq_frames = analysis["freq_frames"]
         frame_rate = float(analysis["frame_rate"])
         ceiling = float(analysis["ceiling"])
@@ -681,11 +681,11 @@ class HapticAudioProcessor:
                 "frequency": [(0.0, 160.0), (duration_sec, 160.0)],
             }
 
-        # 1. Detect active haptic regions and split long spans at sharp transient re-triggers
-        active = comp > 0.06
-        min_gap_frames = max(1, int(round(0.028 * frame_rate)))
+        # 1. Low activity floor (0.015) keeps subtle playful ghost taps between beats!
+        active = comp > 0.015
+        min_gap_frames = max(1, int(round(0.012 * frame_rate)))
 
-        # Close tiny micro-dropouts (< 28ms) inside continuous notes
+        # Close only ultra-tiny micro-dropouts (< 12ms) so rhythmic gaps stay crisp
         closed = active.copy()
         idx = 0
         while idx < n_frames:
@@ -698,9 +698,10 @@ class HapticAudioProcessor:
             else:
                 idx += 1
 
-        # Locate sharp percussive transient peaks for rhythmic segmentation
-        min_peak_dist = max(2, int(round(0.065 * frame_rate)))
-        peaks, _ = scipy.signal.find_peaks(hits, height=0.22, distance=min_peak_dist, prominence=0.14)
+        # Split long sustained spans only at strong rhythmic re-attacks (min ~110ms apart)
+        # so double-attacks stay organically grouped inside a groove instead of getting over-chopped
+        min_peak_dist = max(2, int(round(0.11 * frame_rate)))
+        peaks, _ = scipy.signal.find_peaks(hits, height=0.28, distance=min_peak_dist, prominence=0.18)
         peak_set = set(int(p) for p in peaks)
 
         raw_segments: list[tuple[int, int]] = []
@@ -714,7 +715,6 @@ class HapticAudioProcessor:
                 i += 1
             seg_end = i
 
-            # Split long regions at interior percussive attack peaks
             interior_splits = [
                 p for p in sorted(peak_set)
                 if seg_start + min_peak_dist <= p <= seg_end - max(2, min_peak_dist // 2)
@@ -724,73 +724,45 @@ class HapticAudioProcessor:
                 if b1 - b0 >= 2:
                     raw_segments.append((b0, b1))
 
-        # Classify each segment into Click, Punch, Swell, or Rumble using true envelope geometry
+        # Build clips with their TRUE normalized HPSS envelope curve preserved!
         clips: list[dict] = []
         for s_f, e_f in raw_segments:
             t_start = float(s_f / frame_rate)
-            t_dur = float(max(0.025, (e_f - s_f) / frame_rate))
-            if t_start >= duration_sec - 0.015:
+            t_dur = float(max(0.020, (e_f - s_f) / frame_rate))
+            if t_start >= duration_sec - 0.010:
                 continue
-            t_dur = min(t_dur, max(0.02, duration_sec - t_start))
+            t_dur = min(t_dur, max(0.020, duration_sec - t_start))
 
             seg_comp = comp[s_f:e_f]
-            seg_hits = hits[s_f:e_f]
-            seg_sus = sustain[s_f:e_f]
+            peak_amp = float(np.clip(np.max(seg_comp), 0.02, 1.0))
 
-            peak_amp = float(np.clip(np.max(seg_comp), 0.12, 1.0))
-            hit_score = float(np.max(seg_hits))
-            hit_start = float(np.max(seg_hits[: max(1, len(seg_hits) // 3)]))
-            sus_score = float(np.mean(seg_sus))
-
-            n_seg = len(seg_comp)
-            peak_idx = int(np.argmax(seg_comp))
-            peak_pos_ratio = float(peak_idx) / max(1.0, float(n_seg - 1))
-
-            third = max(1, n_seg // 3)
-            early_mean = float(np.mean(seg_comp[:third]))
-            late_mean = float(np.mean(seg_comp[third:]))
-            start_level = float(np.mean(seg_comp[: max(1, min(3, n_seg))]))
-            tail_level = float(np.mean(seg_comp[-max(1, min(3, n_seg)) :]))
-
-            # 1. Click: very short, crisp percussive transient
-            if t_dur <= 0.085 and hit_score >= sus_score * 0.75:
-                shape = "Click"
-            # 2. Swell: genuine crescendo (starts softer, ramps up to a mid/late peak, not a sharp initial hit)
-            elif (
-                t_dur >= 0.18
-                and peak_pos_ratio >= 0.42
-                and start_level <= peak_amp * 0.62
-                and late_mean >= early_mean * 1.12
-                and hit_start < peak_amp * 0.75
-            ):
-                shape = "Swell"
-            # 3. Punch: front-loaded impact & decay (kicks, snares, synth stabs up to 420ms)
-            elif (
-                t_dur <= 0.42
-                and (
-                    (peak_pos_ratio <= 0.35 and hit_start >= sus_score * 0.65)
-                    or (early_mean >= late_mean * 1.18 and tail_level <= peak_amp * 0.65)
-                )
-            ):
-                shape = "Punch"
-            # 4. Rumble: sustained held notes, bass bodies & steady plateaus
+            # Sample the exact organic micro-dynamics (up to 96 points per clip)
+            norm_seg = np.clip(seg_comp / max(1e-5, peak_amp), 0.0, 1.0)
+            n_curve = max(8, min(96, len(norm_seg)))
+            if len(norm_seg) != n_curve:
+                x_in = np.linspace(0.0, 1.0, len(norm_seg), dtype=np.float64)
+                x_out = np.linspace(0.0, 1.0, n_curve, dtype=np.float64)
+                curve_pts = np.interp(x_out, x_in, norm_seg)
             else:
-                shape = "Rumble"
+                curve_pts = norm_seg
+            env_curve = [round(float(v), 4) for v in curve_pts]
 
             clips.append(
                 {
                     "start": round(t_start, 4),
                     "duration": round(t_dur, 4),
-                    "shape": shape,
+                    "shape": "Original",
                     "amplitude": round(peak_amp, 3),
                     "frequency": 160.0,  # Frequency automation lane drives base LRA curve
+                    "env_curve": env_curve,
+                    "orig_env_curve": list(env_curve),
                 }
             )
 
-        # Keep sequencer snappy on very long/dense tracks by capping at 550 strongest clips
-        if len(clips) > 550:
+        # Viewport-virtualized canvas handles dense tracks smoothly (cap at 2000 clips)
+        if len(clips) > 2000:
             clips.sort(key=lambda c: c["amplitude"] * min(0.4, c["duration"]), reverse=True)
-            clips = clips[:550]
+            clips = clips[:2000]
             clips.sort(key=lambda c: c["start"])
 
         # 2. Build clean Amplitude Automation breakpoints (macro velocity ceiling curve)
@@ -816,49 +788,67 @@ class HapticAudioProcessor:
     # SHARED OGG VORBIS PACKAGING & CLIP-TO-OGG RENDERER
     # ==========================================================================
     @staticmethod
-    def _build_clip_shape_envelope(num_samples: int, sr: int, shape: str) -> np.ndarray:
+    def _build_clip_shape_envelope(
+        num_samples: int,
+        sr: int,
+        shape: str,
+        env_curve: list[float] | None = None,
+    ) -> np.ndarray:
         if num_samples <= 1:
             return np.ones(max(1, num_samples), dtype=np.float32)
+
+        # Organic transcribed envelope: preserves real audio double-hits, ripples & groove!
+        if shape == "Original" and env_curve is not None and len(env_curve) >= 2:
+            src = np.asarray(env_curve, dtype=np.float64)
+            x_src = np.linspace(0.0, 1.0, len(src), dtype=np.float64)
+            x_dst = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
+            env = np.interp(x_dst, x_src, src)
+            fade = max(1, min(num_samples // 10, int(round(0.0025 * sr))))
+            if fade > 1:
+                env[:fade] *= np.linspace(0.0, 1.0, fade, endpoint=True)
+                env[-fade:] *= np.linspace(1.0, 0.0, fade, endpoint=True)
+            return np.clip(env, 0.0, 1.0).astype(np.float32)
 
         u = np.linspace(0.0, 1.0, num_samples, dtype=np.float64)
 
         if shape == "Click":
-            atk = max(1, min(num_samples // 4, int(round(0.0015 * sr))))
+            atk = max(1, min(num_samples // 4, int(round(0.0012 * sr))))
             env = np.empty(num_samples, dtype=np.float64)
             env[:atk] = np.linspace(0.0, 1.0, atk, endpoint=True)
             decay_n = num_samples - atk
             if decay_n > 0:
                 u_dec = np.linspace(0.0, 1.0, decay_n, dtype=np.float64)
-                env[atk:] = np.exp(-8.5 * u_dec) * (1.0 - 0.15 * u_dec)
+                env[atk:] = np.exp(-9.0 * u_dec) * (1.0 - 0.12 * u_dec)
             return np.clip(env, 0.0, 1.0).astype(np.float32)
 
-        if shape == "Punch":
-            atk = max(1, min(num_samples // 5, int(round(0.003 * sr))))
-            hold = max(1, int(round(num_samples * 0.22)))
+        if shape in ("Punch", "Original"):
+            atk = max(1, min(num_samples // 6, int(round(0.0025 * sr))))
+            hold = max(1, int(round(num_samples * 0.12)))
             hold_end = min(num_samples, atk + hold)
             env = np.ones(num_samples, dtype=np.float64)
             env[:atk] = np.linspace(0.0, 1.0, atk, endpoint=True)
             tail_n = num_samples - hold_end
             if tail_n > 0:
                 u_tail = np.linspace(0.0, 1.0, tail_n, dtype=np.float64)
-                env[hold_end:] = np.power(1.0 - u_tail, 1.65)
+                env[hold_end:] = np.power(1.0 - u_tail, 2.05)
             return np.clip(env, 0.0, 1.0).astype(np.float32)
 
         if shape == "Swell":
-            peak_pos = 0.72
+            peak_pos = 0.74
             env = np.where(
                 u <= peak_pos,
-                0.5 * (1.0 - np.cos(np.pi * (u / peak_pos))),
+                np.power(0.5 * (1.0 - np.cos(np.pi * (u / peak_pos))), 1.35),
                 0.5 * (1.0 + np.cos(np.pi * ((u - peak_pos) / (1.0 - peak_pos)))),
             )
             return np.clip(env, 0.0, 1.0).astype(np.float32)
 
+        # Rumble: lively dual-modulated tactile texture with clean edge ramps
         ramp = max(1, min(num_samples // 4, int(round(0.008 * sr))))
         env = np.ones(num_samples, dtype=np.float64)
         env[:ramp] = np.linspace(0.0, 1.0, ramp, endpoint=True)
         env[-ramp:] = np.minimum(env[-ramp:], np.linspace(1.0, 0.0, ramp, endpoint=True))
         t_local = np.arange(num_samples, dtype=np.float64) / float(sr)
-        texture = 0.86 + 0.14 * np.sin(2.0 * np.pi * 18.0 * t_local)
+        texture = 0.84 + 0.10 * np.sin(2.0 * np.pi * 15.0 * t_local) + 0.06 * np.sin(2.0 * np.pi * 27.0 * t_local)
         return np.clip(env * texture, 0.0, 1.0).astype(np.float32)
 
     @classmethod
@@ -939,7 +929,7 @@ class HapticAudioProcessor:
             if n_clip < 2 or amp <= 1e-4:
                 continue
 
-            env = cls._build_clip_shape_envelope(n_clip, sr, shape) * amp
+            env = cls._build_clip_shape_envelope(n_clip, sr, shape, clip.get("env_curve")) * amp
             clip_env[s_idx:e_idx] = np.maximum(clip_env[s_idx:e_idx], env)
 
             offset = freq - 160.0
@@ -977,7 +967,7 @@ class HapticAudioProcessor:
 
         nyquist = 0.5 * float(sr)
         if num_samples > 24 and nyquist > 60.0:
-            b_env, a_env = scipy.signal.butter(2, 45.0 / nyquist, btype="low")
+            b_env, a_env = scipy.signal.butter(2, 38.0 / nyquist, btype="low")
             final_env = np.clip(scipy.signal.filtfilt(b_env, a_env, final_env), 0.0, 1.0)
 
             b_frq, a_frq = scipy.signal.butter(2, 16.0 / nyquist, btype="low")
@@ -1077,7 +1067,7 @@ class HapticAudioProcessor:
         """
         '✎ Generate & Edit' pipeline: runs single-pass decode, in-memory htdemucs
         separation, HPSS synthesis, BPM estimation, and transcribes results into
-        editable clips + Amplitude/Frequency automation lanes for `sequencer.py`.
+        organic-envelope clips + Amplitude/Frequency automation lanes for `sequencer.py`.
         """
         sens = cls.SENSITIVITY_PRESETS.get(sensitivity_name, cls.SENSITIVITY_PRESETS["Balanced"])
         vel = cls.VELOCITY_PRESETS.get(velocity_name, cls.VELOCITY_PRESETS["Default"])
@@ -1104,7 +1094,7 @@ class HapticAudioProcessor:
             lra_cfg=lra_cfg,
         )
 
-        status_callback("Step 4/4 • Transcribing HPSS events into DAW clips, automation & BPM grid...")
+        status_callback("Step 4/4 • Transcribing organic HPSS envelopes into DAW clips & BPM grid...")
         duration_sec = len(y_orig_mono) / float(cls.TARGET_SR)
         detected_bpm = cls._estimate_bpm(y_ref_mix, cls.TARGET_SR)
         clips, automation = cls._transcribe_to_sequencer_data(
@@ -1114,7 +1104,7 @@ class HapticAudioProcessor:
         )
 
         status_callback(
-            f"Sequencer Ready • Transcribed {len(clips)} clips @ {detected_bpm:.1f} BPM ({freq_desc})"
+            f"Sequencer Ready • Transcribed {len(clips)} organic clips @ {detected_bpm:.1f} BPM ({freq_desc})"
         )
 
         return {
