@@ -1,5 +1,5 @@
-﻿# ==============================================================================
-# PIXEL HAPTIC STUDIO — sequencer.py
+# ==============================================================================
+# RINGTONE HAPTIC GENERATOR FOR ANDROID v1.0.0 — sequencer.py
 # Material 3 Expressive DAW-like Haptic Sequencer Window with zoomable/scrollable
 # waveform timeline, BPM Beat Grid (1/4, 1/8, 1/16 snap), editable haptic clips
 # (Click, Punch, Swell, Rumble), Amplitude (0–100%) & Frequency (80–250 Hz)
@@ -278,7 +278,7 @@ class _AudioPreviewPlayer:
         if len(samples) < 16:
             return False
 
-        fd, tmp_path = tempfile.mkstemp(prefix="pixel_haptic_prev_", suffix=".wav")
+        fd, tmp_path = tempfile.mkstemp(prefix="android_haptic_prev_", suffix=".wav")
         os.close(fd)
         self._temp_path = tmp_path
 
@@ -496,7 +496,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         # Window setup
         self.title(self.WINDOW_TITLE)
         self.geometry("1260x820")
-        self.minsize(920, 680)
+        self.minsize(960, 680)
         self.configure(fg_color=self.m3["md-sys-color-surface"])
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -724,12 +724,12 @@ class HapticSequencerWindow(ctk.CTkToplevel):
 
         # Left Transport Group
         left_bar = ctk.CTkFrame(self.toolbar, fg_color="transparent")
-        left_bar.grid(row=0, column=0, padx=(14, 10), pady=10, sticky="w")
+        left_bar.grid(row=0, column=0, padx=(12, 6), pady=10, sticky="w")
 
         self.play_btn = ctk.CTkButton(
             left_bar,
             text="▶  Play",
-            width=96,
+            width=88,
             height=36,
             corner_radius=18,
             font=f_label,
@@ -743,7 +743,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.stop_btn = ctk.CTkButton(
             left_bar,
             text="⏹",
-            width=40,
+            width=36,
             height=36,
             corner_radius=18,
             font=f_label,
@@ -752,19 +752,19 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             text_color=self.m3["md-sys-color-on-surface"],
             command=self._stop_playback,
         )
-        self.stop_btn.pack(side="left", padx=(0, 10))
+        self.stop_btn.pack(side="left", padx=(0, 8))
 
         self.time_badge = ctk.CTkLabel(
             left_bar,
             text=self._format_timecode(0.0),
-            width=138,
+            width=128,
             height=34,
             corner_radius=14,
             font=f_mono,
             fg_color=self.m3["md-sys-color-surface-container-low"],
             text_color=self.m3["md-sys-color-on-surface"],
         )
-        self.time_badge.pack(side="left", padx=(0, 10))
+        self.time_badge.pack(side="left", padx=(0, 8))
 
         self.preview_group = M3ExpressiveButtonGroup(
             left_bar,
@@ -773,11 +773,13 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             tokens=self.m3,
             command=self._on_preview_mode_changed,
         )
+        for opt_name, btn in self.preview_group.buttons.items():
+            btn.configure(width=82 if opt_name == "Haptic LPF" else 62)
         self.preview_group.pack(side="left")
 
-        # Center BPM & Snap Controls
+        # Center BPM, Snap & Zoom Controls
         mid_bar = ctk.CTkFrame(self.toolbar, fg_color="transparent")
-        mid_bar.grid(row=0, column=1, padx=8, pady=10)
+        mid_bar.grid(row=0, column=1, padx=6, pady=10)
 
         ctk.CTkLabel(
             mid_bar,
@@ -789,7 +791,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         ctk.CTkButton(
             mid_bar,
             text="−",
-            width=28,
+            width=26,
             height=30,
             corner_radius=12,
             fg_color=self.m3["md-sys-color-surface-container-high"],
@@ -801,7 +803,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         self.bpm_entry = ctk.CTkEntry(
             mid_bar,
             textvariable=self.bpm_var,
-            width=58,
+            width=54,
             height=30,
             corner_radius=10,
             justify="center",
@@ -817,21 +819,21 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         ctk.CTkButton(
             mid_bar,
             text="+",
-            width=28,
+            width=26,
             height=30,
             corner_radius=12,
             fg_color=self.m3["md-sys-color-surface-container-high"],
             hover_color=self.m3["md-sys-color-surface-container-highest"],
             text_color=self.m3["md-sys-color-on-surface"],
             command=lambda: self._nudge_bpm(1.0),
-        ).pack(side="left", padx=(2, 12))
+        ).pack(side="left", padx=(2, 10))
 
         ctk.CTkLabel(
             mid_bar,
             text="Snap",
             font=f_label,
             text_color=self.m3["md-sys-color-on-surface-variant"],
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         self.snap_group = M3ExpressiveButtonGroup(
             mid_bar,
@@ -840,13 +842,15 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             tokens=self.m3,
             command=lambda _: self._redraw_timeline(),
         )
-        self.snap_group.pack(side="left", padx=(0, 12))
+        for btn in self.snap_group.buttons.values():
+            btn.configure(width=44)
+        self.snap_group.pack(side="left", padx=(0, 10))
 
         # Zoom controls
         ctk.CTkButton(
             mid_bar,
             text="−",
-            width=30,
+            width=28,
             height=30,
             corner_radius=12,
             fg_color=self.m3["md-sys-color-surface-container-high"],
@@ -858,7 +862,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         ctk.CTkButton(
             mid_bar,
             text="Fit",
-            width=42,
+            width=40,
             height=30,
             corner_radius=12,
             font=f_caption,
@@ -871,7 +875,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         ctk.CTkButton(
             mid_bar,
             text="+",
-            width=30,
+            width=28,
             height=30,
             corner_radius=12,
             fg_color=self.m3["md-sys-color-surface-container-high"],
@@ -882,12 +886,12 @@ class HapticSequencerWindow(ctk.CTkToplevel):
 
         # Right Export Button
         right_bar = ctk.CTkFrame(self.toolbar, fg_color="transparent")
-        right_bar.grid(row=0, column=2, padx=(10, 14), pady=10, sticky="e")
+        right_bar.grid(row=0, column=2, padx=(6, 12), pady=10, sticky="e")
 
         self.export_btn = ctk.CTkButton(
             right_bar,
             text="✦  Export Haptic .OGG",
-            width=182,
+            width=168,
             height=38,
             corner_radius=19,
             font=f_label,
@@ -1072,6 +1076,8 @@ class HapticSequencerWindow(ctk.CTkToplevel):
             tokens=self.m3,
             command=self._on_clip_shape_changed,
         )
+        for btn in self.shape_group.buttons.values():
+            btn.configure(width=76)
         self.shape_group.grid(row=1, column=0, columnspan=3, sticky="ew")
 
         # Center Inspector: Sliders for Selected Clip Amplitude & Frequency
@@ -1684,22 +1690,31 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         vis_start = self.view_start_sec
         vis_end = min(self.duration_sec, vis_start + (w / max(1.0, self.px_per_sec)))
 
-        # 2. BPM Beat Grid Lines & Ruler Ticks
+        # 2. BPM Beat Grid Lines & Collision-Free Ruler Ticks
         beat_sec = 60.0 / max(40.0, self.bpm_val)
         sub_div = max(1, self.SNAP_DIVISIONS.get(self.snap_var.get(), 1))
         sub_sec = beat_sec / float(sub_div)
         sub_px = sub_sec * self.px_per_sec
 
-        # Avoid clutter when zoomed far out
+        # Avoid grid clutter when zoomed far out
         draw_sub = sub_div > 1 and sub_px >= 14.0
         step_sec = sub_sec if draw_sub else beat_sec
         while step_sec * self.px_per_sec < 18.0:
             step_sec *= 2.0
 
+        # Choose a clean power-of-2 bar label stride so "Bar N" + timestamp never overlap
+        bar_px = beat_sec * 4.0 * self.px_per_sec
+        bar_stride = 1
+        while bar_px * bar_stride < 68.0:
+            bar_stride *= 2
+
         first_idx = max(0, int(math.floor(vis_start / step_sec)))
         last_idx = int(math.ceil(vis_end / step_sec)) + 1
 
         ruler_top, ruler_bot = bounds["ruler"]
+        last_bar_label_x = -1e9
+        last_time_label_x = -1e9
+
         for idx in range(first_idx, last_idx):
             t_sec = idx * step_sec
             if t_sec > self.duration_sec + 1e-6:
@@ -1709,40 +1724,51 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                 continue
 
             beat_num = t_sec / beat_sec
-            is_bar = abs(beat_num - round(beat_num)) < 1e-3 and (int(round(beat_num)) % 4 == 0)
-            is_beat = abs(beat_num - round(beat_num)) < 1e-3
+            beat_int = int(round(beat_num))
+            is_beat = abs(beat_num - beat_int) < 1e-3
+            is_bar = is_beat and (beat_int % 4 == 0)
 
             if is_bar:
-                c.create_line(x, ruler_top, x, total_h, fill=outline, width=1)
-                bar_idx = (int(round(beat_num)) // 4) + 1
-                c.create_text(
-                    x + 4,
-                    ruler_top + 10,
-                    text=f"Bar {bar_idx}",
-                    fill=on_surf,
-                    font=("Segoe UI Variable Text", 9, "bold"),
-                    anchor="w",
-                )
-                c.create_text(
-                    x + 4,
-                    ruler_top + 23,
-                    text=f"{t_sec:.2f}s",
-                    fill=on_var,
-                    font=("Consolas", 8),
-                    anchor="w",
-                )
+                bar_zero_idx = beat_int // 4
+                is_major_bar = (bar_zero_idx % bar_stride == 0)
+                if is_major_bar:
+                    c.create_line(x, ruler_top, x, total_h, fill=outline, width=1)
+                    if x - last_bar_label_x >= 60.0:
+                        c.create_text(
+                            x + 4,
+                            ruler_top + 10,
+                            text=f"Bar {bar_zero_idx + 1}",
+                            fill=on_surf,
+                            font=("Segoe UI Variable Text", 9, "bold"),
+                            anchor="w",
+                        )
+                        last_bar_label_x = x
+                    if x - last_time_label_x >= 56.0:
+                        c.create_text(
+                            x + 4,
+                            ruler_top + 23,
+                            text=f"{t_sec:.2f}s",
+                            fill=on_var,
+                            font=("Consolas", 8),
+                            anchor="w",
+                        )
+                        last_time_label_x = x
+                elif bar_px >= 12.0:
+                    c.create_line(x, ruler_bot, x, total_h, fill=outline_v, width=1)
+                    c.create_line(x, ruler_bot - 6, x, ruler_bot, fill=on_var, width=1)
             elif is_beat:
                 c.create_line(x, ruler_bot, x, total_h, fill=outline_v, width=1)
                 c.create_line(x, ruler_bot - 8, x, ruler_bot, fill=on_var, width=1)
-                if beat_sec * self.px_per_sec >= 52.0:
+                if beat_sec * self.px_per_sec >= 58.0 and (x - last_time_label_x >= 54.0):
                     c.create_text(
                         x + 3,
-                        ruler_top + 22,
+                        ruler_top + 23,
                         text=f"{t_sec:.2f}s",
                         fill=on_var,
                         font=("Consolas", 8),
                         anchor="w",
                     )
+                    last_time_label_x = x
             else:
                 c.create_line(
                     x,
@@ -1888,7 +1914,6 @@ class HapticSequencerWindow(ctk.CTkToplevel):
                     poly_top.extend([x, mid_y - float(maxs[x]) * half_h * scale])
                     poly_bot.extend([x, mid_y - float(mins[x]) * half_h * scale])
                 if len(poly_top) >= 4:
-                    # Reversed bottom half closes the waveform envelope polygon cleanly
                     rev_bot = []
                     for i in range(len(poly_bot) - 2, -1, -2):
                         rev_bot.extend([poly_bot[i], poly_bot[i + 1]])
@@ -2937,7 +2962,7 @@ class HapticSequencerWindow(ctk.CTkToplevel):
         downloads = Path.home() / "Downloads"
         downloads.mkdir(parents=True, exist_ok=True)
         safe_stem = Path(self.source_name).stem or "sequencer_track"
-        return str(downloads / f"{safe_stem}_pixel_haptic.ogg")
+        return str(downloads / f"{safe_stem}_android_haptic.ogg")
 
     def _start_export(self) -> None:
         if self._is_exporting:
